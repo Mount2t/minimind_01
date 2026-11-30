@@ -160,3 +160,15 @@ def precompute_freqs_cis(dim: int, end: int, rope_base, rope_scaling:Optional[di
     freqs_sin = torch.cat([torch.sin(freqs),torch.sin(freqs)],dim = -1) * attn_factor
 
     return freqs_cos, freqs_sin
+
+def repeat_kv(x: torch.Tensor,n_rep:int)->torch.Tensor:
+    bs,slen,num_key_value_heads,head_dim = x.shape
+    if n_rep == 1:
+        return x 
+
+    # expand 后的张量在底层内存里不是连续排列的，直接调 .view() 会报错；而 .reshape()更聪明，遇到不连续的内存会自动先复制整理好再变形。
+    return (
+           x[:,:,:,None,:]
+           .expand(bs,slen,num_key_value_heads,n_rep,head_dim)
+           .reshape(bs,slen,num_key_value_heads*n_rep,head_dim)
+    )
