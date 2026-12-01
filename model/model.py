@@ -184,17 +184,21 @@ class Attention(nn.Module):
         )
 
         assert args.num_attention_heads % self.num_key_value_heads == 0, "num_attention_heads must be divisible by num_key_value_heads"
-
+        # n_local_heads: Query（Q）的注意力头数
+        # num_key_value_heads: Key（K）和 Value（V）的注意力头数
+        # n_rep: 每个 Key/Value 头对应的 Query 头数，即 Q 头数 / K/V 头数 GQA的复制倍数
+        # head_dim: 每个注意力头的维度大小，即隐藏层大小 / 注意力头数
         self.n_local_heads = args.num_attention_heads 
         self.num_key_value_heads = self.num_key_value_heads
         self.n_rep = self.n_local_heads // self.num_key_value_heads
         self.head_dim = args.hidden_size // args.num_attention_heads
-
+        # q_proj  把输入向量 x 线性投影成 Query（Q）
+        # k_proj  把输入向量 x 线性投影成 Key（K）
         self.q_proj = nn.Linear(args.hidden_size,args.num_attention_heads * self.head_dim,bias=False)
         self.k_proj = nn.Linear(args.hidden_size,self.num_key_value_heads * self.head_dim,bias=False)
         self.v_proj = nn.Linear(args.hidden_size,self.num_key_value_heads * self.head_dim,bias=False)
         self.o_proj = nn.Linear(args.num_attention_heads * self.head_dim,args.hidden_size,bias=False)
-
+        # attn_dropout  加在注意力权重（Softmax 之后）上的随机失活层，防过拟合
         self.attn_dropout = nn.Dropout(args.dropout)
         #残差网络
         self.resid_dropout = nn.Dropout(args.dropout) 
