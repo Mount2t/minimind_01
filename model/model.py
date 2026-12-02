@@ -1,3 +1,9 @@
+import math
+from typing import Optional, Tuple
+
+import torch
+import torch.nn as nn
+from torch.nn import functional as F
 from transformers import PretrainedConfig
 
 
@@ -72,37 +78,34 @@ class MokioMindConfig(PretrainedConfig):
         )
 
 
-import torch
-import math
-import torch.nn as nn
-from typing import Optional, Tuple, List, Union
-from torch.nn import functional as F
-
-
 # 继承nn.Module类
 class RMSNorm(nn.Module):
-    # _init_方法初始化参数
+    # __init__方法初始化参数
     def __init__(self, dim: int, eps: float = 1e-5):
         super().__init__()
         self.dim = dim
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(dim))
 
-    def forward(self, x):
-        # 计算均值和方差  keepdim保证维度不变
-        mean_square = x.pow(2).mean(-1, keepdim=True)
-        # 计算归一化后的输出
-        x_normed = x * torch.rsqrt(mean_square + self.eps)
-        return self.weight * x_normed
+    def _norm(self, x: torch.Tensor) -> torch.Tensor:
+        # 计算均方根归一化，keepdim保证维度不变
+        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # 先转为float32计算避免半精度(fp16)下pow(2)溢出，再转回原dtype
+        return self.weight * self._norm(x.float()).type_as(x)
 
 
 def precompute_freqs_cis(
-    dim: int, end: int, rope_base, rope_scaling: Optional[dict] = None
+    dim: int,
+    end: int = int(32 * 1024),
+    rope_base: float = 1e6,
+    rope_scaling: Optional[dict] = None,
 ):
     # 1.初始化RoPE频率 实现论文中的公式
     # arange就是等差数列从0开始最大为dim 公差为2
     freqs, attn_factor = (
-        1.0 / (rope_base ** (torch.arange(0, dim, 2).float() / dim)),
+        1.0 / (rope_base ** (torch.arange(0, dim, 2)[: (dim // 2)].float() / dim)),
         1.0,
     )
 
@@ -131,16 +134,15 @@ def precompute_freqs_cis(
             # 4. 计算高频区和低频区的维度切分点
             # low: 不需要缩放的高频部分的最高索引
             # high: 需要完全缩放的低频部分的最低索引
-            #  math.floor(...   ) 向下取整，把 low 往小了取；
-            #  math.ceil(...) 向上取整，把 high 往大了取。
+            # math.floor(...) 向下取整，把 low 往小了取；
+            # math.ceil(...) 向上取整，把 high 往大了取。
             low, high = (
                 max(math.floor(inv_dim(beta_fast)), 0),
-                min(math.ceil(inv_dim(beta_slow)), dim // 2),
+                min(math.ceil(inv_dim(beta_slow)), dim // 2 - 1),
             )
             # 5. 计算混合因子 γ (Ramp)
             # 在 low 之前，ramp 为 0；在 high 之后，ramp 为 1；在 low 和 high 之间，线性过渡。
             # clamp 函数限制了数值只能在 [0, 1] 之间。
-            # clamp(x,min,max)
             ramp = torch.clamp(
                 (torch.arange(dim // 2, device=freqs.device).float() - low)
                 / max(high - low, 0.001),
@@ -157,8 +159,8 @@ def precompute_freqs_cis(
     t = torch.arange(end, device=freqs.device)
 
     # 8. 计算外积：将位置 t 与处理好的频率 freqs 相乘，得到每个位置的旋转角度 θ
-    #  torch.outer(t, freqs) 计算的是两个一维向量的外积（Outer Product），作用是把每个位置 m 和每个频率 θᵢ
-    #  两两相乘，一次性算出所有位置在所有维度上的旋转角度 m · θᵢ。
+    # torch.outer(t, freqs) 计算的是两个一维向量的外积（Outer Product），作用是把每个位置 m 和每个频率 θᵢ
+    # 两两相乘，一次性算出所有位置在所有维度上的旋转角度 m · θᵢ。
     freqs = torch.outer(t, freqs).float()
 
     # 9. 计算 Cos 和 Sin，并应用注意力补偿系数 (attn_factor)
@@ -168,7 +170,7 @@ def precompute_freqs_cis(
     return freqs_cos, freqs_sin
 
 
-def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
+def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
     def rotate_half(x):
         return torch.cat(
             (-x[..., x.shape[-1] // 2 :], x[..., : x.shape[-1] // 2]), dim=-1
@@ -180,7 +182,7 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
     k_embed = (k * cos.unsqueeze(unsqueeze_dim)) + (
         rotate_half(k) * sin.unsqueeze(unsqueeze_dim)
     )
-    return q_embed, k_embed
+    return q_embed.type_as(q), k_embed.type_as(k)
 
 
 def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
@@ -206,6 +208,9 @@ class Attention(nn.Module):
             else args.num_key_value_heads
         )
 
+        assert args.hidden_size % args.num_attention_heads == 0, (
+            "hidden_size must be divisible by num_attention_heads"
+        )
         assert args.num_attention_heads % self.num_key_value_heads == 0, (
             "num_attention_heads must be divisible by num_key_value_heads"
         )
@@ -214,7 +219,6 @@ class Attention(nn.Module):
         # n_rep: 每个 Key/Value 头对应的 Query 头数，即 Q 头数 / K/V 头数 GQA的复制倍数
         # head_dim: 每个注意力头的维度大小，即隐藏层大小 / 注意力头数
         self.n_local_heads = args.num_attention_heads
-        self.num_key_value_heads = self.num_key_value_heads
         self.n_rep = self.n_local_heads // self.num_key_value_heads
         self.head_dim = args.hidden_size // args.num_attention_heads
         # q_proj  把输入向量 x 线性投影成 Query（Q）
@@ -247,9 +251,9 @@ class Attention(nn.Module):
         x: torch.Tensor,
         position_embedding: Tuple[torch.Tensor, torch.Tensor],
         past_key_value: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
-        use_cache=False,
+        use_cache: bool = False,
         attention_mask: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+    ) -> Tuple[torch.Tensor, Optional[Tuple[torch.Tensor, torch.Tensor]]]:
         # 投影，计算QKV
         bsz, seq_len, _ = x.shape
         xq, xk, xv = self.q_proj(x), self.k_proj(x), self.v_proj(x)
@@ -257,32 +261,34 @@ class Attention(nn.Module):
         xq = xq.view(bsz, seq_len, self.n_local_heads, self.head_dim)
         xk = xk.view(bsz, seq_len, self.num_key_value_heads, self.head_dim)
         xv = xv.view(bsz, seq_len, self.num_key_value_heads, self.head_dim)
-        # q和k，使用RoPE
+
+        # q和k，使用RoPE（兼容外层已按 start_pos 切片或直接传入完整预计算表两种方式）
         cos, sin = position_embedding
-        xq, xk = apply_rotary_pos_emb(xq, xk, cos[:seq_len], sin[:seq_len])
-        # 对于k和v，使用repeat(注意kv cache)
+        if cos.shape[0] != seq_len:
+            past_len = past_key_value[0].shape[1] if past_key_value is not None else 0
+            cos = cos[past_len : past_len + seq_len]
+            sin = sin[past_len : past_len + seq_len]
+        xq, xk = apply_rotary_pos_emb(xq, xk, cos, sin)
+
+        # 对于k和v，拼接历史缓存并使用repeat(注意kv cache)
         if past_key_value is not None:
             xk = torch.cat([past_key_value[0], xk], dim=1)
             xv = torch.cat([past_key_value[1], xv], dim=1)
         past_kv = (xk, xv) if use_cache else None
+
         xq, xk, xv = (
             xq.transpose(1, 2),
             repeat_kv(xk, self.n_rep).transpose(1, 2),
             repeat_kv(xv, self.n_rep).transpose(1, 2),
         )
+
         # 进行attention计算，q@k^T/sqrt(d)
         if (
             self.flash_attention
             and seq_len > 1
+            and past_key_value is None
             and (attention_mask is None or torch.all(attention_mask == 1))
         ):
-            attn_mask = (
-                None
-                if attention_mask is None
-                else attention_mask.view(bsz, 1, 1, -1)
-                .expand(bsz, self.n_local_heads, seq_len, -1)
-                .bool()
-            )
             output = F.scaled_dot_product_attention(
                 xq,
                 xk,
@@ -293,21 +299,21 @@ class Attention(nn.Module):
             )
         else:
             scores = (xq @ xk.transpose(-2, -1)) / math.sqrt(self.head_dim)
-            scores = scores + torch.triu(
+            scores[:, :, :, -seq_len:] += torch.triu(
                 torch.full((seq_len, seq_len), float("-inf"), device=scores.device),
                 diagonal=1,
             ).unsqueeze(0).unsqueeze(0)
 
-            # 最后拼接头，输出投影，返回
-
             if attention_mask is not None:
                 extended_attention_mask = attention_mask.unsqueeze(1).unsqueeze(2)
-                extended_attention_mask = (1.0 - extended_attention_mask) * -1e9
-                scores = scores + extended_attention_mask
+                extended_attention_mask = (1.0 - extended_attention_mask.float()) * -1e9
+                scores = scores.float() + extended_attention_mask
 
             scores = F.softmax(scores.float(), dim=-1).type_as(xq)
             scores = self.attn_dropout(scores)
             output = scores @ xv
+
+        # 最后拼接头，输出投影，返回
         output = output.transpose(1, 2).reshape(bsz, seq_len, -1)
         output = self.resid_dropout(self.o_proj(output))
         return output, past_kv
