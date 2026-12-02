@@ -171,17 +171,38 @@ def precompute_freqs_cis(
 
 
 def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
+    """
+    对 Query 和 Key 张量应用旋转位置编码 (RoPE)。
+
+    实际作用:
+        通过将 q 和 k 的特征维度两两配对并在二维平面上进行角度旋转，将 token 的绝对位置
+        转化为注意力内积中的相对位置信息，同时保持向量模长不变。
+
+    函数用法:
+        q_embed, k_embed = apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1)
+        - q, k: 形状通常为 (bsz, seq_len, num_heads, head_dim)
+        - cos, sin: 预计算的旋转余弦/正弦表，形状为 (seq_len, head_dim)
+        - unsqueeze_dim: 用于在 cos/sin 中插入长度为 1 的维度以对齐注意力头维度进行广播；
+          当 q/k 为 (bsz, seq_len, n_heads, head_dim) 时取 1，若先 transpose 成
+          (bsz, n_heads, seq_len, head_dim) 则应取 2。
+        - 返回: 旋转后且与原输入 dtype 一致的 (q_embed, k_embed)。
+    """
+
     def rotate_half(x):
+        # x.shape[-1] 获取最后一维 (head_dim) 长度；
+        # 切片成后半段取负与前半段，再用 torch.cat 沿最后一维 (dim=-1) 拼接，构造 [-x2, x1]
         return torch.cat(
             (-x[..., x.shape[-1] // 2 :], x[..., : x.shape[-1] // 2]), dim=-1
         )
 
+    # cos.unsqueeze(unsqueeze_dim) 插入长度为 1 的维度，变为 (seq_len, 1, head_dim) 以广播对齐多头维度
     q_embed = (q * cos.unsqueeze(unsqueeze_dim)) + (
         rotate_half(q) * sin.unsqueeze(unsqueeze_dim)
     )
     k_embed = (k * cos.unsqueeze(unsqueeze_dim)) + (
         rotate_half(k) * sin.unsqueeze(unsqueeze_dim)
     )
+    # .type_as(...) 将结果转回与原 q/k 相同的精度 (如 fp16/bf16)，防止与 float32 的 cos/sin 相乘后类型提升
     return q_embed.type_as(q), k_embed.type_as(k)
 
 
