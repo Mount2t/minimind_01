@@ -5,6 +5,7 @@ import torch
 import torch.nn as nn
 from torch.nn import functional as F
 from transformers import PretrainedConfig
+from .activation_functions import ACT2FN
 
 
 class MokioMindConfig(PretrainedConfig):
@@ -225,7 +226,7 @@ def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
     # 这里就是把x的4个维度的大小分别赋值给bs, slen, num_key_value_heads, head_dim
     #  bs = batch size 批次大小
     #  slen = sequence length 序列长度
-    #  num_key_value_heads = Key/Value 注意力头数   
+    #  num_key_value_heads = Key/Value 注意力头数
     # head_dim = 每个注意力头的维度大小
     bs, slen, num_key_value_heads, head_dim = x.shape
     if n_rep == 1:
@@ -364,3 +365,28 @@ class Attention(nn.Module):
         output = output.transpose(1, 2).reshape(bsz, seq_len, -1)
         output = self.resid_dropout(self.o_proj(output))
         return output, past_kv
+
+
+class FeedFoward(nn.Moudule):
+    # 初始化
+    # 升维
+    # 降维
+    # 门控
+    # dropout
+    # 激活函数
+    def __init__(self, args: MokioMindConfig):
+        super().__init__()
+        if args.intermediate_size is None:
+            intermediate_size = int(args.hidden_size * 8 / 3)
+            args.intermediate_size = 64 * ((intermediate_size + 64 - 1) // 64)
+
+        self.up_proj = nn.Linear(args.hidden_size, args.intermediate_size, bias=False)
+        self.down_proj = nn.Linear(args.intermediate_size, args.hidden_size, bias=False)
+        self.gate_proj = nn.Linear(args.hidden_size, args.intermediate_size, bias=False)
+        self.dropout = nn.Dropout(args.dropout)
+        self.act_fn = ACT2FN[args.hidden_act]
+
+    def forward(self, x):
+        return self.dropout(
+            self.down_proj(self.act_fn(self.up_proj(x)) * self.gate_proj(x))
+        )
