@@ -207,11 +207,33 @@ def apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=1):
 
 
 def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
+    """
+    对分组查询注意力 (GQA) 中的 Key 或 Value 张量进行头维度复制，使其头数与 Query 对齐。
+
+    实际作用:
+        在 GQA 中，Key/Value 的头数 (num_key_value_heads) 通常少于 Query 的头数 (n_local_heads)，
+        计算注意力点积前需要将每个 K/V 头连续复制 n_rep 份，使同一组内的多个 Q 头共享对应的 K/V 头。
+
+    函数用法:
+        k_or_v = repeat_kv(x, n_rep)
+        - x: 形状为 (bs, slen, num_key_value_heads, head_dim) 的 4 维 torch.Tensor
+        - n_rep: 复制倍数，等于 num_attention_heads // num_key_value_heads
+        - 返回: 形状为 (bs, slen, num_key_value_heads * n_rep, head_dim) 的张量；
+          当 n_rep == 1（标准 MHA）时直接原样返回，无额外开销。
+    """
+
+    # 这里就是把x的4个维度的大小分别赋值给bs, slen, num_key_value_heads, head_dim
+    #  bs = batch size 批次大小
+    #  slen = sequence length 序列长度
+    #  num_key_value_heads = Key/Value 注意力头数   
+    # head_dim = 每个注意力头的维度大小
     bs, slen, num_key_value_heads, head_dim = x.shape
     if n_rep == 1:
         return x
 
-    # expand 后的张量在底层内存里不是连续排列的，直接调 .view() 会报错；而 .reshape()更聪明，遇到不连续的内存会自动先复制整理好再变形。
+    # 1. x[:, :, :, None, :] 在 num_key_value_heads 后插入长度为 1 的新维度 -> (bs, slen, n_kv_heads, 1, head_dim)
+    # 2. .expand(...) 零内存拷贝地将该维度从 1 放大到 n_rep，且保证同头的复制品相邻排列
+    # 3. .reshape(...) 将 n_kv_heads 与 n_rep 合并为一维；expand 后内存不连续，直接用 .view() 会报错，.reshape() 会自动整理内存
     return (
         x[:, :, :, None, :]
         .expand(bs, slen, num_key_value_heads, n_rep, head_dim)
@@ -320,10 +342,14 @@ class Attention(nn.Module):
             )
         else:
             scores = (xq @ xk.transpose(-2, -1)) / math.sqrt(self.head_dim)
-            scores[:, :, :, -seq_len:] += torch.triu(
-                torch.full((seq_len, seq_len), float("-inf"), device=scores.device),
-                diagonal=1,
-            ).unsqueeze(0).unsqueeze(0)
+            scores[:, :, :, -seq_len:] += (
+                torch.triu(
+                    torch.full((seq_len, seq_len), float("-inf"), device=scores.device),
+                    diagonal=1,
+                )
+                .unsqueeze(0)
+                .unsqueeze(0)
+            )
 
             if attention_mask is not None:
                 extended_attention_mask = attention_mask.unsqueeze(1).unsqueeze(2)
