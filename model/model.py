@@ -5,7 +5,7 @@ import torch
 import torch.nn as nn
 from torch.nn import functional as F
 from transformers import PretrainedConfig
-from .activation_functions import ACT2FN
+from transformers.activations import ACT2FN
 
 
 class MokioMindConfig(PretrainedConfig):
@@ -367,7 +367,7 @@ class Attention(nn.Module):
         return output, past_kv
 
 
-class FeedFoward(nn.Moudule):
+class FeedForward(nn.Module):
     # 初始化
     # 升维
     # 降维
@@ -388,7 +388,7 @@ class FeedFoward(nn.Moudule):
 
     def forward(self, x):
         return self.dropout(
-            self.down_proj(self.act_fn(self.up_proj(x)) * self.gate_proj(x))
+            self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
         )
 
 
@@ -404,7 +404,7 @@ class MokioMindBlock(nn.Module):
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
-        self.mlp = FeedFoward(config)
+        self.mlp = FeedForward(config)
 
     def forward(
         self,
