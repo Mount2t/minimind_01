@@ -244,47 +244,66 @@ def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
 
 class Attention(nn.Module):
     def __init__(self, args: MokioMindConfig):
+        # 调用父类 nn.Module 的 __init__()：必须先执行这一步，PyTorch 才能自动登记和管理下面定义的各层可训练参数
         super().__init__()
 
+        # 确定 K/V 注意力头数：若配置中未指定 (None)，则默认等于 Q 的头数（退化为标准 MHA）；否则使用 GQA 的较小头数
         self.num_key_value_heads = (
             args.num_attention_heads
             if args.num_key_value_heads is None
             else args.num_key_value_heads
         )
 
+        # assert 条件, "报错提示"：断言校验，条件为 False 时直接中断并抛出 AssertionError
         assert args.hidden_size % args.num_attention_heads == 0, (
             "hidden_size must be divisible by num_attention_heads"
         )
         assert args.num_attention_heads % self.num_key_value_heads == 0, (
             "num_attention_heads must be divisible by num_key_value_heads"
         )
-        # n_local_heads: Query（Q）的注意力头数
-        # num_key_value_heads: Key（K）和 Value（V）的注意力头数
-        # n_rep: 每个 Key/Value 头对应的 Query 头数，即 Q 头数 / K/V 头数 GQA的复制倍数
-        # head_dim: 每个注意力头的维度大小，即隐藏层大小 / 注意力头数
+
+        # n_local_heads: Query（Q）的注意力头数（沿用 LLaMA 分布式命名，单卡时即总 Q 头数）
         self.n_local_heads = args.num_attention_heads
+        # n_rep: 每个 K/V 头需要复制的倍数（Q 头数 // K/V 头数），用于 GQA 广播对齐
         self.n_rep = self.n_local_heads // self.num_key_value_heads
+        # head_dim: 每个注意力头的特征维度大小（隐藏层总维度 // Q 头数）
         self.head_dim = args.hidden_size // args.num_attention_heads
-        # q_proj  把输入向量 x 线性投影成 Query（Q）
-        # k_proj  把输入向量 x 线性投影成 Key（K）
+
+        # nn.Linear(in_features, out_features, bias=True)：创建线性变换层 (y = xW^T + b)
+        # - 第1个参数 in_features: 输入向量最后一维的大小
+        # - 第2个参数 out_features: 输出向量最后一维的大小（决定内部权重矩阵形状为 out x in）
+        # - bias=False: 不使用偏置项 +b，减少参数量且训练更稳定
+        # q_proj: 将输入 x (hidden_size) 投影为 Query（n_heads * head_dim）
         self.q_proj = nn.Linear(
             args.hidden_size, args.num_attention_heads * self.head_dim, bias=False
         )
+        # k_proj: 将输入 x (hidden_size) 投影为 Key（n_kv_heads * head_dim，GQA 下维度更小以省显存）
         self.k_proj = nn.Linear(
             args.hidden_size, self.num_key_value_heads * self.head_dim, bias=False
         )
+        # v_proj: 将输入 x (hidden_size) 投影为 Value（n_kv_heads * head_dim）
         self.v_proj = nn.Linear(
             args.hidden_size, self.num_key_value_heads * self.head_dim, bias=False
         )
+        # o_proj: 将多头拼接后的输出 (n_heads * head_dim) 融合投影回 hidden_size
         self.o_proj = nn.Linear(
             args.num_attention_heads * self.head_dim, args.hidden_size, bias=False
         )
-        # attn_dropout  加在注意力权重（Softmax 之后）上的随机失活层，防过拟合
-        self.attn_dropout = nn.Dropout(args.dropout)
-        # 残差网络
-        self.resid_dropout = nn.Dropout(args.dropout)
-        self.dropout = args.dropout
 
+        # nn.Dropout(p)：创建随机失活层，仅在 model.train() 训练模式生效，推理模式 model.eval() 自动关闭
+        # - 参数 p (args.dropout): 每个元素被随机置 0 的概率，其余元素按 1/(1-p) 放大以保持期望不变
+        # attn_dropout: 作用在 Softmax 之后的注意力权重矩阵上，随机遮蔽部分词元连接，防止过拟合
+        self.attn_dropout = nn.Dropout(args.dropout)
+        # resid_dropout: 作用在 o_proj 输出之后、残差相加之前，正则化分支输出且不破坏主干残差信息流
+        self.resid_dropout = nn.Dropout(args.dropout)
+        # 保存 dropout 概率值，供 Flash Attention 算子的 dropout_p 参数直接传入使用
+        self.dropout = args.dropout
+        
+        
+
+        # hasattr(obj, name)：Python 内置函数，检查对象/模块 obj 是否存在名为 name 的属性或方法，返回 True/False
+        # torch.nn.functional 是 PyTorch 的无状态纯函数模块；此处探测 PyTorch>=2.0 是否支持 scaled_dot_product_attention，
+        # 并结合配置开关 args.flash_attention 决定是否走 Flash Attention 加速路径（否则退回手写矩阵乘法）
         self.flash_attention = (
             hasattr(torch.nn.functional, "scaled_dot_product_attention")
             and args.flash_attention
