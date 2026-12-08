@@ -451,6 +451,7 @@ class MokioMindBlock(nn.Module):
 class MokioMindModel(nn.Module):
     def __init__(self, config: MokioMindConfig):
         super().__init__()
+        self.config = config
         self.vocab_size, self.num_hidden_layers = (
             config.vocab_size,
             config.num_hidden_layers,
@@ -562,9 +563,8 @@ class MokioMindForCausalLM(PreTrainedModel, GenerationMixin):
         )
         logits = self.lm_head(hidden_states[:, slice_indices, :])
 
-        out = CausalLMOutputWithPast()
-        out.__setitem__("last_hidden_state", hidden_states)
-        out.__setitem__("logits", logits)
-        out.__setitem__("past_key_values", past_key_values)
-
-        return out
+        return CausalLMOutputWithPast(
+            logits=logits,
+            past_key_values=past_key_values,
+            hidden_states=hidden_states,
+        )
