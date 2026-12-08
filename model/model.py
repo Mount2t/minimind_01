@@ -545,6 +545,7 @@ class MokioMindForCausalLM(PreTrainedModel, GenerationMixin):
         ] = None,
         use_cache: bool = False,
         logits_to_keep: Union[int, torch.Tensor] = 0,
+        labels: Optional[torch.Tensor] = None,
         **args,
     ):
         hidden_states, past_key_values = self.model(
@@ -563,7 +564,19 @@ class MokioMindForCausalLM(PreTrainedModel, GenerationMixin):
         )
         logits = self.lm_head(hidden_states[:, slice_indices, :])
 
+        loss = None
+        if labels is not None:
+            # 自回归错位对齐：用前 T-1 个位置的预测 logits[..., :-1, :] 对齐后 T-1 个目标 token labels[..., 1:]
+            shift_logits = logits[..., :-1, :].contiguous()
+            shift_labels = labels[..., 1:].contiguous()
+            loss = F.cross_entropy(
+                shift_logits.view(-1, shift_logits.size(-1)),
+                shift_labels.view(-1),
+                ignore_index=-100,
+            )
+
         return CausalLMOutputWithPast(
+            loss=loss,
             logits=logits,
             past_key_values=past_key_values,
             hidden_states=hidden_states,
